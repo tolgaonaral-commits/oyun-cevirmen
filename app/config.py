@@ -49,6 +49,7 @@ DEFAULTS = {
     "region_box_position": "below", # "below" / "above"
     "subtitle_font_size": 17,
     "subtitle_show_original": False,
+    "region_show_frame": False,     # False: çerçeve sadece altyazı modu açılınca birkaç saniye görünür
 
     # --- Çeviri ---
     "translator": "ollama",         # "ollama" (yerel LLM, en iyi) veya "google" (ücretsiz, internet)

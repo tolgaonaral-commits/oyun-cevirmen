@@ -67,6 +67,8 @@ class Overlay(QWidget):
         self.toast_text = ""
         self.toast_until = 0.0
         self.paused = False
+        self.frame_until = 0.0                  # bölge çerçevesinin kısa süre görüneceği an
+        self._frame_timer = QTimer(self, interval=40, timeout=self._frame_tick)
         self._toast_timer = QTimer(self, singleShot=True, timeout=self.update)
         self._busy_timer = QTimer(self, interval=120, timeout=self.update)
         self._fade = QVariantAnimation(self)
@@ -120,9 +122,32 @@ class Overlay(QWidget):
 
     def set_region(self, region, active):
         self.region, self.region_active = region, active
-        if not active:
+        if active and region:
+            self.flash_region()
+        else:
             self.sub_text = self.sub_src = ""
+            self.frame_until = 0.0
+            self._frame_timer.stop()
         self.update()
+
+    def flash_region(self, seconds=2.5):
+        """Altyazı bölgesini kısa süre gösterip yavaşça kaybeder."""
+        self.frame_until = time.time() + seconds
+        self._frame_timer.start()
+        self.update()
+
+    def _frame_tick(self):
+        if time.time() >= self.frame_until:
+            self._frame_timer.stop()
+        self.update()
+
+    def _region_frame_alpha(self) -> float:
+        if not (self.region and self.region_active):
+            return 0.0
+        left = self.frame_until - time.time()
+        if left > 0:
+            return min(1.0, left / 0.6)  # son 0,6 sn'de yavaşça kaybolur
+        return 0.45 if self.cfg["region_show_frame"] else 0.0
 
     def set_subtitle(self, text, src="", busy=False):
         self.sub_text, self.sub_busy = text, busy
@@ -148,12 +173,12 @@ class Overlay(QWidget):
                 p.setPen(QPen(QColor(T.GOLD), 2))
                 p.setBrush(QColor(255, 181, 71, 30))
                 p.drawRoundedRect(r, 6, 6)
-            if self.region:
+            if self.region and self.region_active:
                 r = self.smap.rect_to_logical(*self.region)
-                p.setPen(QPen(QColor(255, 79, 139, 140 if self.region_active else 60), 1, Qt.DashLine))
-                p.setBrush(Qt.NoBrush)
-                p.drawRoundedRect(r, 6, 6)
-                if self.region_active and (self.sub_text or self.sub_busy):
+                a = self._region_frame_alpha()
+                if a > 0:
+                    self._paint_region_frame(p, r, a, label=time.time() < self.frame_until)
+                if self.sub_text or self.sub_busy:
                     self._paint_subtitle(p, r)
             if self.card:
                 p.setOpacity(self.card_alpha)
@@ -193,6 +218,35 @@ class Overlay(QWidget):
                 p.fillRect(r.adjusted(-1, -1, 1, 1), fill)
                 p.setPen(QPen(c, 2.5, Qt.SolidLine, Qt.RoundCap))
                 p.drawLine(QPointF(r.left(), r.bottom() + 2), QPointF(r.right(), r.bottom() + 2))
+
+    def _paint_region_frame(self, p: QPainter, r: QRectF, alpha: float, label: bool):
+        """Kesik çizgili kutu yerine sade köşe işaretleri (ve kısa süre küçük bir etiket)."""
+        p.save()
+        p.setOpacity(alpha)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 79, 139, 16))
+        p.drawRoundedRect(r, 8, 8)
+        pen = QPen(QColor(T.PINK), 3, Qt.SolidLine, Qt.RoundCap)
+        p.setPen(pen)
+        L = max(8.0, min(24.0, r.width() / 4, r.height() / 3))
+        for cx, cy, dx, dy in ((r.left(), r.top(), 1, 1), (r.right(), r.top(), -1, 1),
+                               (r.left(), r.bottom(), 1, -1), (r.right(), r.bottom(), -1, -1)):
+            p.drawLine(QPointF(cx, cy), QPointF(cx + dx * L, cy))
+            p.drawLine(QPointF(cx, cy), QPointF(cx, cy + dy * L))
+        if label:
+            f = _font(9, QFont.DemiBold)
+            p.setFont(f)
+            text = "💬 Altyazı bölgesi"
+            tw = QFontMetrics(f).horizontalAdvance(text) + 18
+            th = QFontMetrics(f).height() + 6
+            y = r.top() - th - 6 if r.top() - th - 6 > 0 else r.top() + 6
+            lr = QRectF(r.left(), y, tw, th)
+            p.setPen(Qt.NoPen)
+            p.setBrush(T.accent_gradient(lr))
+            p.drawRoundedRect(lr, th / 2, th / 2)
+            p.setPen(QColor("#ffffff"))
+            p.drawText(lr, Qt.AlignCenter, text)
+        p.restore()
 
     def _paint_toast(self, p: QPainter):
         f = _font(11.5, QFont.DemiBold)

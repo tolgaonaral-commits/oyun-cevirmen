@@ -1016,6 +1016,8 @@ class SettingsPage(QWidget):
         seg3.changed.connect(lambda v: self.set("region_box_position", v))
         self.row(lay, "Altyazı çevirisinin yeri", None, seg3)
         self.toggle(lay, "subtitle_show_original", "Altyazıda orijinal İngilizceyi de göster")
+        self.toggle(lay, "region_show_frame", "Altyazı bölgesinin çerçevesini hep göster",
+                    "Kapalıyken çerçeve sadece altyazı çevirisini açınca birkaç saniye görünür.")
 
     def _pick_color(self):
         c = QColorDialog.getColor(QColor(self.cfg["highlight_color"]), self, "Vurgu rengi")
