@@ -19,6 +19,18 @@ Bütün tuşlar ve ayarlar: **Ç simgesi → Ayarlar**.
 
 ---
 
+## En kolay yol: hazır exe
+**Releases → Son sürüm** sayfasından `OyunCevirmen-windows.zip` dosyasını indir, aç ve `OyunCevirmen\OyunCevirmen.exe`'yi çalıştır.
+Kodda her değişiklik olduğunda GitHub bu exe'yi kendisi yeniden oluşturur. Python kurmana gerek yok
+(yine de aşağıdaki **Ollama** ve **İngilizce OCR paketi** adımları geçerli).
+
+## Kaynak koddan çalıştırma ve güncelleme
+Bir kere indir:
+```
+git clone https://github.com/tolgaonaral-commits/oyun-cevirmen
+```
+Sonra klasördeki `install.bat` → `run.bat`. Güncelleme olduğunda sadece **`update.bat`**'a çift tıkla.
+
 ## Kurulum (yaklaşık 10 dakika)
 
 ### 1) Python 3.12
