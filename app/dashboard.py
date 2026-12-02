@@ -63,7 +63,7 @@ def scroll(widget: QWidget) -> QScrollArea:
 
 # ======================================================================= Ana Sayfa
 class ModeCard(GradientFrame):
-    def __init__(self, icon, title, desc, keys: list[str], c1, c2, glow, toggle_cb=None):
+    def __init__(self, icon, title, desc, keys: list[str], c1, c2, glow, toggle_cb=None, action=None):
         super().__init__(c1, c2, glow=glow)
         self.setMinimumHeight(190)
         lay = QVBoxLayout(self)
@@ -79,6 +79,8 @@ class ModeCard(GradientFrame):
             self.switch = ToggleSwitch()
             self.switch.toggled.connect(lambda _on: toggle_cb())
             top.addWidget(self.switch, 0, Qt.AlignTop)
+        if action:
+            top.addWidget(button(action[0], "Primary", action[1]), 0, Qt.AlignTop)
         lay.addLayout(top)
         t = label(title)
         t.setStyleSheet("font-size:18px; font-weight:800;")
@@ -138,9 +140,14 @@ class HomePage(QWidget):
                                     "Diyalog kutusunu veya altyazı satırını seç; yazı değiştikçe Türkçesi hemen "
                                     "altında belirir.", [], "#5d1e5c", "#2b0b2c", T.PINK,
                                     toggle_cb=self.app.toggle_region)
+        self.card_area = ModeCard("📖", "Alan Analizi",
+                                  "Bir alanı seç (diyalog, görev metni, mektup…). İçindeki yazının tamamı çevrilir, "
+                                  "önemli kelime ve kalıplar o metindeki anlamıyla açıklanır.", [],
+                                  "#7a3a1e", "#3a1210", T.ORANGE, action=("Alan seç", self._pick_area))
         grid.addWidget(self.card_inspect, 0, 0)
         grid.addWidget(self.card_scan, 0, 1)
-        grid.addWidget(self.card_region, 0, 2)
+        grid.addWidget(self.card_region, 1, 0)
+        grid.addWidget(self.card_area, 1, 1)
         m.addLayout(grid)
 
         m.addLayout(section_title("Durum"))
@@ -197,13 +204,20 @@ class HomePage(QWidget):
         r.addWidget(self.review_btn)
         root.addWidget(right)
 
+    def _pick_area(self):
+        """Pencere oyunun önünü kapatmasın: önce gizle, sonra alan seçimini başlat."""
+        self.win.hide()
+        QTimer.singleShot(250, self.app.select_area)
+
     def refresh(self):
         app, cfg = self.app, self.app.cfg
         self.card_inspect.set_keys([key_label(cfg["key_inspect_hold"]) + " basılı"])
         self.card_scan.set_keys([key_label(cfg["key_scan_toggle"])])
         self.card_region.set_keys([key_label(cfg["key_region_select"]) + " bölge seç",
                                    key_label(cfg["key_region_toggle"]) + " aç/kapa"])
+        self.card_area.set_keys([key_label(cfg["key_area"]) + " alan seç"])
         self.card_inspect.set_active(not app.paused)
+        self.card_area.set_active(not app.paused)
         self.card_scan.set_on(app.scan_on)
         self.card_region.set_on(app.region_on)
 
@@ -974,6 +988,7 @@ class SettingsPage(QWidget):
                  ("key_scan_toggle", "Tarama modu aç/kapa", None),
                  ("key_region_select", "Altyazı bölgesi seç", None),
                  ("key_region_toggle", "Altyazı çevirisi aç/kapa", None),
+                 ("key_area", "Alan analizi", "Bir alan seç: içindeki metnin tamamı çevrilir ve açıklanır"),
                  ("key_mark_known", "Kart açıkken: Biliyorum", "Kelime bir daha işaretlenmez"),
                  ("key_speak", "Kart açıkken: Sesli oku", None),
                  ("key_hide_card", "Kartı kapat", None),
@@ -1018,6 +1033,9 @@ class SettingsPage(QWidget):
         self.toggle(lay, "subtitle_show_original", "Altyazıda orijinal İngilizceyi de göster")
         self.toggle(lay, "region_show_frame", "Altyazı bölgesinin çerçevesini hep göster",
                     "Kapalıyken çerçeve sadece altyazı çevirisini açınca birkaç saniye görünür.")
+        self.toggle(lay, "area_show_original", "Alan analizinde orijinal İngilizceyi de göster")
+        self.toggle(lay, "area_save_words", "Alan analizindeki zor kelimeleri Kelimelerim'e ekle",
+                    "Böylece Tekrar Et bölümünde karşına gelirler.")
 
     def _pick_color(self):
         c = QColorDialog.getColor(QColor(self.cfg["highlight_color"]), self, "Vurgu rengi")

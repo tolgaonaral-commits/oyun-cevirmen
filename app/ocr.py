@@ -268,6 +268,35 @@ def word_at(lines: list[Line], px: float, py: float, max_dist: float = 14) -> Wo
     return best
 
 
+def area_text(lines: list[Line]) -> str:
+    """Bir alandaki satırları metne çevirir. Satır sonuna kadar dolu (sarılmış) satırlar aynı paragrafta
+    birleşir. Kısa satırlar (menü, seçenek listesi) ve büyük boşluklar yeni satır olarak kalır."""
+    lines = [ln for ln in lines if ln.text.strip()]
+    if not lines:
+        return ""
+    maxw = max(ln.w for ln in lines) or 1
+    out: list[str] = []
+    prev = None
+    for ln in lines:
+        t = " ".join(ln.text.split())
+        if prev is not None:
+            gap = ln.y - (prev.y + prev.h)
+            hmax = max(prev.h, ln.h) or 1
+            wrapped = prev.w >= 0.6 * maxw and gap < 0.9 * hmax and abs(ln.h - prev.h) < 0.5 * hmax
+            if wrapped:
+                if out[-1].endswith("-") and not out[-1].endswith(" -") and t[:1].islower():
+                    out[-1] = out[-1][:-1] + t  # satır sonunda bölünmüş kelime
+                else:
+                    out[-1] += " " + t
+                prev = ln
+                continue
+            if gap > 1.4 * hmax:
+                out.append("")  # paragraf boşluğu
+        out.append(t)
+        prev = ln
+    return "\n".join(out).strip()
+
+
 def sentence_context(lines: list[Line], line: Line, max_chars: int = 300) -> str:
     """Kelimenin satırını ve hemen üst/alt satırları (aynı paragraf gibi duranları) bağlam olarak birleştir."""
     if line is None:

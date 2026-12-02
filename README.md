@@ -12,6 +12,7 @@ yerel bir yapay zekâ ile olur. Ücretsizdir ve internet gerektirmez.
 | **Basılı tut & bak** | **ALT**'ı basılı tut, fareyi bir kelimeye getir. Kartta o cümledeki anlamı, diğer anlamları, okunuşu, seviyesi (A1–C2), kısa açıklama ve cümlenin Türkçesi var. Yapay zekâ yazdıkça kart dolar, beklemezsin. |
 | **Tarama modu** | **F8**. Ekranı okur, **senin seviyene göre** zor kelimeleri renkli işaretler (B2 sarı, C1 turuncu, C2 pembe). Üstüne gelince kart açılır; çeviriler önceden hazırlanır. |
 | **Altyazı çevirisi** | **F9** ile diyalog kutusunu/altyazıyı seç, **F10** aç/kapa. Yazı değiştikçe Türkçesi altında akarak belirir. |
+| **Alan analizi** | **F6**'ya bas ve fareyle bir alan seç (diyalog, görev metni, mektup, menü…). Alandaki yazının tamamı okunur. Yanında açılan panelde metnin akıcı Türkçesi, **senin seviyene göre** öğrenmen gereken kelime ve kalıplar (o metindeki anlamıyla) ve argo, espri, ton gibi incelikler yer alır. **F5** metni sesli okur, **F4** paneli kapatır. Zor kelimeler Kelimelerim'e eklenir. |
 | **Biliyorum / Dinle / Kapat** | Kart açıkken **F3** biliyorum (bir daha işaretlenmez), **F5** sesli oku, **F4** kapat. |
 | **Duraklat** | **F7** — her şeyi anında durdurur/devam ettirir. |
 

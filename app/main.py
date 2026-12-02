@@ -2,6 +2,7 @@
 from __future__ import annotations
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -15,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 from . import capture, winapi
 from . import theme as T
 from .config import Config, data_dir, level_threshold
-from .ocr import create_backend, english_tokens, sentence_context, word_at
+from .ocr import area_text, create_backend, english_tokens, sentence_context, word_at
 from .overlay import Overlay, RegionSelector, ScreenMap
 from .translator import Translator
 from .selfupdate import UPDATED_FLAG, cleanup_downloads
@@ -30,6 +31,7 @@ class Bus(QObject):
     lookup_partial = Signal(object)  # (key, yarım sonuç)
     scan_done = Signal(object)
     region_done = Signal(object)     # (state, text)
+    area_done = Signal(object)       # (token, state, veri)
     status = Signal(str)
     state = Signal()                 # mod/durum değişti -> pencereyi yenile
     history = Signal()               # kelime listesi değişti
@@ -114,6 +116,10 @@ class App:
         self.overlay.show()
         self.selector = RegionSelector(self.smap)
         self.selector.selected.connect(self.on_region_selected)
+        self.area_selector = RegionSelector(
+            self.smap, "Analiz edilecek alanı fareyle seç (diyalog, görev metni, mektup, menü…)   ·   ESC: iptal",
+            T.GOLD)
+        self.area_selector.selected.connect(self.on_area_selected)
 
         # durum
         self.paused = False
@@ -142,11 +148,17 @@ class App:
         self.region_last_raw = ""
         self.region_shown_src = ""
         self.region_history: list[str] = []
+        self.area_rect = None
+        self.area_token = 0
+        self.area_visible = False
+        self.area_data: dict = {}
+        self.area_hard: set[str] = set()
         self.keys_prev: dict[str, bool] = {}
 
         self.exec_inspect = ThreadPoolExecutor(1, thread_name_prefix="inspect")
         self.exec_scan = ThreadPoolExecutor(1, thread_name_prefix="scan")
         self.exec_region = ThreadPoolExecutor(1, thread_name_prefix="region")
+        self.exec_area = ThreadPoolExecutor(1, thread_name_prefix="area")
         self.lookups = LookupWorkers(self._do_lookup)
 
         b = self.bus
@@ -155,6 +167,7 @@ class App:
         b.lookup_partial.connect(self.on_lookup_partial)
         b.scan_done.connect(self.on_scan_done)
         b.region_done.connect(self.on_region_done)
+        b.area_done.connect(self.on_area_done)
         b.status.connect(self.on_status)
 
         self.overlay.set_region(self.region, False)
@@ -252,6 +265,7 @@ class App:
         m.addAction(self.act_scan)
         m.addAction(self.act_region)
         m.addAction("Altyazı bölgesi seç…", self.select_region)
+        m.addAction("Alan analizi (bir alan seç)…", self.select_area)
         m.addAction(self.act_pause)
         m.addSeparator()
         m.addAction("Kelimelerim", lambda: self.window.go("vocab"))
@@ -385,7 +399,7 @@ class App:
             return False
 
     KEYS = ("key_pause", "key_scan_toggle", "key_region_select", "key_region_toggle", "key_mark_known",
-            "key_hide_card", "key_speak")
+            "key_hide_card", "key_speak", "key_area")
 
     def tick(self):
         if self.hotkeys_suspended:
@@ -402,12 +416,20 @@ class App:
             self.select_region()
         if self.pressed("key_region_toggle"):
             self.toggle_region()
+        if self.pressed("key_area"):
+            self.select_area()
         if self.pressed("key_mark_known"):
             self.mark_card_known()
         if self.pressed("key_hide_card"):
-            self.hide_card()
-        if self.pressed("key_speak") and self.card_word:
-            self.speak(self.card_word["word"])
+            if self.overlay.card or not self.area_visible:
+                self.hide_card()
+            else:
+                self.hide_area()
+        if self.pressed("key_speak"):
+            if self.card_word:
+                self.speak(self.card_word["word"])
+            elif self.area_visible and self.area_data.get("text"):
+                self.speak(self.area_data["text"])
 
         cx, cy = winapi.cursor_pos()
         now = time.time()
@@ -766,6 +788,113 @@ class App:
             self.overlay.set_subtitle(text, busy=False)
         elif state == "err":
             self.overlay.set_subtitle("⚠ " + text, busy=False)
+
+    # ------------------------------------------------------------------ alan analizi
+    def select_area(self):
+        if self.ocr is None:
+            self.toast("OCR henüz hazır değil, birkaç saniye sonra tekrar dene")
+            return
+        self.hide_card()
+        self.area_selector.start()
+
+    def on_area_selected(self, rect):
+        if rect is None:
+            self.toast("Alan seçimi iptal")
+            return
+        self.area_rect = rect
+        self.area_token += 1
+        self.area_visible = True
+        self.area_data = {"stage": "okunuyor"}
+        self.area_hard = set()
+        self.overlay.show_area(rect, self.area_data, busy=True)
+        self.exec_area.submit(self._area_job, self.area_token, rect)
+
+    def hide_area(self):
+        self.area_visible = False
+        self.area_token += 1  # devam eden analizin sonucu paneli tekrar açmasın
+        self.overlay.hide_area()
+
+    def _area_hard_words(self, lines) -> list[str]:
+        thr, mlen = level_threshold(self.cfg["level"]), self.cfg["min_word_len"]
+        seen: dict[str, float] = {}
+        for ln in lines:
+            for i, wd in enumerate(ln.words):
+                tok = english_tokens(wd)
+                if tok and tok.lower() not in seen and self.vocab.hard_level(tok, thr, mlen, line_start=(i == 0)):
+                    seen[tok.lower()] = self.vocab.word_zipf(tok)
+        return sorted(seen, key=seen.get)[:12]  # en nadirler önce
+
+    def _area_job(self, token, rect):
+        emit = lambda state, val: self.bus.area_done.emit((token, state, val))
+        try:
+            time.sleep(0.15)  # seçim penceresi ekrandan tamamen kalksın
+            img, off = capture.grab(*rect)
+            big = max(rect[2], rect[3])
+            up = self.cfg["inspect_upscale"] if big <= 1400 else (1.5 if big <= 2200 else 1.0)
+            lines = self.ocr.recognize(img, off, up)
+            text = area_text(lines)
+            if sum(c.isalpha() for c in text) < 2:
+                emit("err", "Bu alanda okunabilen bir yazı bulunamadı. Biraz daha geniş bir alan seçmeyi dene.")
+                return
+            hard = self._area_hard_words(lines)
+            emit("text", {"text": text, "hard": hard})
+            res = self.tr.analyze_text(text, hard, self.cfg["level"],
+                                       on_partial=lambda part: emit("partial", part))
+            emit("ok", res)
+        except Exception as e:
+            traceback.print_exc()
+            emit("err", str(e))
+
+    def _decorate_words(self, words):
+        out = []
+        for w in words or []:
+            en = w.get("en", "").strip()
+            single = en and " " not in en
+            out.append({**w, "level": self.vocab.level(en) if single else None})
+        return out
+
+    def on_area_done(self, payload):
+        token, state, val = payload
+        if token != self.area_token or not self.area_visible:
+            return
+        rect = self.area_rect
+        if state == "text":
+            self.area_hard = set(val["hard"])
+            self.area_data = {"text": val["text"], "stage": "çevriliyor"}
+            self.overlay.show_area(rect, self.area_data, busy=True)
+        elif state == "partial":
+            data = {**self.area_data, **val, "words": self._decorate_words(val.get("words"))}
+            self.overlay.show_area(rect, data, busy=True)
+        elif state == "ok":
+            self.area_data = {**self.area_data, **val, "words": self._decorate_words(val.get("words"))}
+            self.area_data.pop("stage", None)
+            self.overlay.show_area(rect, self.area_data, busy=False)
+            if self.cfg["area_save_words"]:
+                self._save_area_words(self.area_data)
+        elif state == "err":
+            self.overlay.show_area(rect, self.area_data, busy=False, error="⚠ " + str(val))
+
+    def _save_area_words(self, data):
+        """Analizdeki zor kelimeleri ve kalıpları Kelimelerim'e ekler (tekrar listesine girerler)."""
+        text = data.get("text", "")
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
+        thr = level_threshold(self.cfg["level"])
+        saved = 0
+        for w in data.get("words") or []:
+            en = w["en"].strip()
+            phrase = " " in en
+            if not phrase and en.lower() not in self.area_hard and not self.vocab.hard_level(en, thr, 1):
+                continue  # kullanıcının seviyesine göre kolay kelime
+            if not phrase and self.vocab.is_known(en):
+                continue
+            first = en.split()[0].lower()
+            ctx = next((s for s in sentences if first in s.lower()), text[:200])
+            meaning = w["tr"] + (f" — {w['note']}" if w.get("note") else "")
+            self.vocab.add_history(en, "", meaning, ctx[:300])
+            saved += 1
+        if saved:
+            self.bus.history.emit()
+            self.toast(f"📚 {saved} kelime/kalıp Kelimelerim'e eklendi", 2200)
 
 
 def setup_logging():

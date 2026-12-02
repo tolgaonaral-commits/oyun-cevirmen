@@ -24,6 +24,7 @@ DEFAULTS = {
     "key_hide_card": "F4",          # kartı kapat
     "key_speak": "F5",              # açık karttaki kelimeyi sesli oku
     "key_pause": "F7",              # her şeyi duraklat / devam
+    "key_area": "F6",               # bir alan seç, içindeki metni komple çevir ve analiz et
 
     # --- OCR ---
     "ocr_engine": "windows",        # "windows" (hızlı, kurulum yok) veya "rapidocr" (GPU/DirectML)
@@ -50,6 +51,10 @@ DEFAULTS = {
     "subtitle_font_size": 17,
     "subtitle_show_original": False,
     "region_show_frame": False,     # False: çerçeve sadece altyazı modu açılınca birkaç saniye görünür
+
+    # --- Alan analizi ---
+    "area_show_original": False,    # panelde okunan İngilizce metni de göster
+    "area_save_words": True,        # analizdeki zor kelimeleri Kelimelerim'e (tekrar listesine) ekle
 
     # --- Çeviri ---
     "translator": "ollama",         # "ollama" (yerel LLM, en iyi) veya "google" (ücretsiz, internet)

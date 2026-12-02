@@ -69,6 +69,12 @@ class Overlay(QWidget):
         self.paused = False
         self.frame_until = 0.0                  # bölge çerçevesinin kısa süre görüneceği an
         self._frame_timer = QTimer(self, interval=40, timeout=self._frame_tick)
+        self.area: dict | None = None           # alan analizi paneli {"rect", "data", "busy", "error"}
+        self.area_alpha = 1.0
+        self._area_timer = QTimer(self, interval=120, timeout=self.update)
+        self._area_fade = QVariantAnimation(self)
+        self._area_fade.setDuration(160)
+        self._area_fade.valueChanged.connect(self._set_area_alpha)
         self._toast_timer = QTimer(self, singleShot=True, timeout=self.update)
         self._busy_timer = QTimer(self, interval=120, timeout=self.update)
         self._fade = QVariantAnimation(self)
@@ -118,6 +124,31 @@ class Overlay(QWidget):
             self.card = None
             self.hover_box = None
             self._busy_timer.stop()
+            self.update()
+
+    # ---------- alan analizi ----------
+    def _set_area_alpha(self, v):
+        self.area_alpha = float(v)
+        self.update()
+
+    def show_area(self, rect, data: dict, busy=False, error: str | None = None):
+        new = self.area is None or self.area["rect"] != rect
+        self.area = {"rect": rect, "data": data, "busy": busy, "error": error}
+        if busy:
+            self._area_timer.start()
+        else:
+            self._area_timer.stop()
+        if new:
+            self._area_fade.stop()
+            self._area_fade.setStartValue(0.0)
+            self._area_fade.setEndValue(1.0)
+            self._area_fade.start()
+        self.update()
+
+    def hide_area(self):
+        if self.area:
+            self.area = None
+            self._area_timer.stop()
             self.update()
 
     def set_region(self, region, active):
@@ -177,9 +208,14 @@ class Overlay(QWidget):
                 r = self.smap.rect_to_logical(*self.region)
                 a = self._region_frame_alpha()
                 if a > 0:
-                    self._paint_region_frame(p, r, a, label=time.time() < self.frame_until)
+                    self._paint_region_frame(p, r, a, "💬 Altyazı bölgesi" if time.time() < self.frame_until else None)
                 if self.sub_text or self.sub_busy:
                     self._paint_subtitle(p, r)
+            if self.area:
+                p.save()
+                p.setOpacity(self.area_alpha)
+                self._paint_area(p)
+                p.restore()
             if self.card:
                 p.setOpacity(self.card_alpha)
                 self._paint_card(p)
@@ -219,14 +255,16 @@ class Overlay(QWidget):
                 p.setPen(QPen(c, 2.5, Qt.SolidLine, Qt.RoundCap))
                 p.drawLine(QPointF(r.left(), r.bottom() + 2), QPointF(r.right(), r.bottom() + 2))
 
-    def _paint_region_frame(self, p: QPainter, r: QRectF, alpha: float, label: bool):
+    def _paint_region_frame(self, p: QPainter, r: QRectF, alpha: float, label: str | None, color=T.PINK):
         """Kesik çizgili kutu yerine sade köşe işaretleri (ve kısa süre küçük bir etiket)."""
         p.save()
-        p.setOpacity(alpha)
+        p.setOpacity(p.opacity() * alpha)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(255, 79, 139, 16))
+        fill = QColor(color)
+        fill.setAlpha(16)
+        p.setBrush(fill)
         p.drawRoundedRect(r, 8, 8)
-        pen = QPen(QColor(T.PINK), 3, Qt.SolidLine, Qt.RoundCap)
+        pen = QPen(QColor(color), 3, Qt.SolidLine, Qt.RoundCap)
         p.setPen(pen)
         L = max(8.0, min(24.0, r.width() / 4, r.height() / 3))
         for cx, cy, dx, dy in ((r.left(), r.top(), 1, 1), (r.right(), r.top(), -1, 1),
@@ -236,7 +274,7 @@ class Overlay(QWidget):
         if label:
             f = _font(9, QFont.DemiBold)
             p.setFont(f)
-            text = "💬 Altyazı bölgesi"
+            text = label
             tw = QFontMetrics(f).horizontalAdvance(text) + 18
             th = QFontMetrics(f).height() + 6
             y = r.top() - th - 6 if r.top() - th - 6 > 0 else r.top() + 6
@@ -302,6 +340,177 @@ class Overlay(QWidget):
         p.setFont(f)
         p.setPen(QColor("#fff7ea"))
         p.drawText(QRectF(x + 16, cy, inner, h), Qt.TextWordWrap | Qt.AlignHCenter, text)
+
+    # ---------- alan analizi paneli ----------
+    def _area_layout(self, base: float, W: float):
+        a = self.area
+        d = a["data"]
+        pad = 18
+        inner = W - 2 * pad
+        F = {
+            "head": _font(base + 2, QFont.Bold),
+            "stat": _font(base - 2.5),
+            "orig": _font(base - 2, italic=True),
+            "trans": _font(base + 1, QFont.DemiBold),
+            "label": _font(base - 3, QFont.Bold),
+            "en": _font(base - 0.5, QFont.Bold),
+            "tr": _font(base - 0.5, QFont.DemiBold),
+            "note": _font(base - 2.5, italic=True),
+            "notes": _font(base - 1.5),
+            "foot": _font(base - 3.5),
+        }
+        blocks = [("head", QFontMetrics(F["head"]).height() + 8, None)]
+        if self.cfg["area_show_original"] and d.get("text"):
+            blocks.append(("orig", _text_h(F["orig"], inner - 12, d["text"]) + 10, d["text"]))
+        if a.get("error"):
+            blocks.append(("error", _text_h(F["trans"], inner, a["error"]) + 8, a["error"]))
+        elif d.get("translation"):
+            blocks.append(("trans", _text_h(F["trans"], inner, d["translation"]) + 8, d["translation"]))
+        else:
+            blocks.append(("wait", QFontMetrics(F["trans"]).height() + 8, d.get("stage") or "çevriliyor"))
+        words = d.get("words") or []
+        if words:
+            fm_en = QFontMetrics(F["en"])
+            colw = min(max(fm_en.horizontalAdvance(w["en"]) for w in words) + 26, inner * 0.42)
+            blocks.append(("label", QFontMetrics(F["label"]).height() + 14, "ÖĞRENİLECEKLER"))
+            for w in words:
+                lh = _text_h(F["en"], colw - 14, w["en"])
+                rh = _text_h(F["tr"], inner - colw, w["tr"])
+                nh = _text_h(F["note"], inner - colw, w["note"]) if w.get("note") else 0
+                blocks.append(("word", max(lh, rh + nh) + 8, (w, colw, rh)))
+        if d.get("notes"):
+            t = "💡 " + d["notes"]
+            blocks.append(("notes", _text_h(F["notes"], inner - 12, t) + 16, t))
+        blocks.append(("foot", QFontMetrics(F["foot"]).height() + 12, None))
+        H = sum(b[1] for b in blocks) + 2 * pad - 6
+        return F, blocks, H, pad, inner
+
+    def _paint_area(self, p: QPainter):
+        a = self.area
+        d = a["data"]
+        ar = self.smap.rect_to_logical(*a["rect"])
+        self._paint_region_frame(p, ar, 0.9, None, T.GOLD)
+        m, gap = 8, 14
+        W = min(680.0, max(460.0, ar.width() * 0.9), self.width() - 2 * m)
+        max_h = self.height() - 2 * m
+        base = float(self.cfg["card_font_size"])
+        while True:  # sığmıyorsa yazıyı biraz küçült
+            F, blocks, H, pad, inner = self._area_layout(base, W)
+            if H <= max_h or base <= 9:
+                break
+            base -= 1
+        H = min(H, max_h)
+
+        # konum: alanın sağı > solu > altı > üstü > sağ üst köşe (metni kapatmasın)
+        if ar.right() + gap + W <= self.width() - m:
+            x, y = ar.right() + gap, ar.top()
+        elif ar.left() - gap - W >= m:
+            x, y = ar.left() - gap - W, ar.top()
+        elif ar.bottom() + gap + H <= self.height() - m:
+            x, y = ar.left(), ar.bottom() + gap
+        elif ar.top() - gap - H >= m:
+            x, y = ar.left(), ar.top() - gap - H
+        else:
+            x, y = self.width() - W - m - 12, m + 60
+        x = min(max(m, x), self.width() - W - m)
+        y = min(max(m, y), self.height() - H - m)
+        box = QRectF(x, y, W, H)
+
+        p.setPen(Qt.NoPen)
+        for i, al in enumerate((40, 25, 12)):
+            p.setBrush(QColor(0, 0, 0, al))
+            p.drawRoundedRect(box.adjusted(-i - 1, -i + 2, i + 1, i + 4), 18 + i, 18 + i)
+        op = int(255 * max(0.88, self.cfg["card_opacity"]))
+        g = QLinearGradient(box.topLeft(), box.bottomRight())
+        g.setColorAt(0, QColor(70, 18, 50, op))
+        g.setColorAt(1, QColor(26, 7, 18, op))
+        p.setBrush(g)
+        p.setPen(QPen(QColor(255, 255, 255, 38), 1))
+        p.drawRoundedRect(box, 16, 16)
+        bar = QRectF(x + 16, y, W - 32, 3)
+        p.fillRect(bar, T.accent_gradient(bar, T.GOLD, T.PINK))
+
+        dots = "•" * (1 + int(time.time() * 6) % 3)
+        p.save()
+        p.setClipRect(box.adjusted(0, 0, 0, -2))
+        cx, cy = x + pad, y + pad - 4
+        for kind, h, val in blocks:
+            r = QRectF(cx, cy, inner, h)
+            if kind == "head":
+                p.setFont(F["head"])
+                p.setPen(QColor("#ffffff"))
+                p.drawText(r, Qt.AlignLeft | Qt.AlignVCenter, "📖 Alan analizi")
+                if a.get("busy"):
+                    stat = "analiz ediliyor " + dots
+                elif d.get("words"):
+                    stat = f"{len(d['words'])} kelime / kalıp"
+                else:
+                    stat = ""
+                p.setFont(F["stat"])
+                p.setPen(QColor(T.DIM))
+                p.drawText(r, Qt.AlignRight | Qt.AlignVCenter, stat)
+            elif kind == "orig":
+                p.fillRect(QRectF(cx, cy + 2, 3, h - 12), QColor(255, 255, 255, 50))
+                p.setFont(F["orig"])
+                p.setPen(QColor(T.DIM))
+                p.drawText(QRectF(cx + 12, cy, inner - 12, h), Qt.TextWordWrap, val)
+            elif kind == "trans":
+                p.setFont(F["trans"])
+                p.setPen(QColor("#fff7ea"))
+                p.drawText(r, Qt.TextWordWrap, val)
+            elif kind == "error":
+                p.setFont(F["trans"])
+                p.setPen(QColor("#ff9aa0"))
+                p.drawText(r, Qt.TextWordWrap, val)
+            elif kind == "wait":
+                p.setFont(F["trans"])
+                p.setPen(QColor(T.MUTED))
+                p.drawText(r, Qt.AlignLeft | Qt.AlignVCenter, val + " " + dots)
+            elif kind == "label":
+                p.setPen(QPen(QColor(255, 255, 255, 25), 1))
+                p.drawLine(QPointF(cx, cy + 4), QPointF(cx + inner, cy + 4))
+                p.setFont(F["label"])
+                p.setPen(QColor(T.GOLD))
+                p.drawText(QRectF(cx, cy + 8, inner, h - 8), Qt.AlignLeft | Qt.AlignVCenter, val)
+            elif kind == "word":
+                w, colw, rh = val
+                lvl = w.get("level")
+                dot = QColor(T.LEVEL_COLORS.get(lvl, T.DIM)) if lvl else QColor("#c8a0ff")  # mor: kalıp/deyim
+                fm = QFontMetrics(F["en"])
+                p.setPen(Qt.NoPen)
+                p.setBrush(dot)
+                p.drawEllipse(QPointF(cx + 4, cy + fm.height() / 2 + 1), 3.5, 3.5)
+                p.setFont(F["en"])
+                p.setPen(QColor("#ffffff"))
+                p.drawText(QRectF(cx + 14, cy, colw - 14, h), Qt.TextWordWrap, w["en"])
+                p.setFont(F["tr"])
+                p.setPen(QColor(T.GOLD))
+                p.drawText(QRectF(cx + colw, cy, inner - colw, rh), Qt.TextWordWrap, w["tr"])
+                if w.get("note"):
+                    p.setFont(F["note"])
+                    p.setPen(QColor(T.MUTED))
+                    p.drawText(QRectF(cx + colw, cy + rh, inner - colw, h - rh), Qt.TextWordWrap, w["note"])
+            elif kind == "notes":
+                p.fillRect(QRectF(cx, cy + 8, 3, h - 14), QColor(255, 79, 139, 140))
+                p.setFont(F["notes"])
+                p.setPen(QColor("#f6cfe0"))
+                p.drawText(QRectF(cx + 12, cy + 7, inner - 12, h - 7), Qt.TextWordWrap, val)
+            elif kind == "foot":
+                p.setPen(QPen(QColor(255, 255, 255, 25), 1))
+                p.drawLine(QPointF(cx, cy + 4), QPointF(cx + inner, cy + 4))
+                p.setFont(F["foot"])
+                keys = [f"{self.cfg['key_hide_card']} kapat"]
+                if self.cfg["tts_enabled"]:
+                    keys.append(f"{self.cfg['key_speak']} dinle")
+                keys.append(f"{self.cfg['key_area']} yeni alan")
+                p.setPen(QColor(T.DIM))
+                fr = QRectF(cx, cy + 7, inner, h - 7)
+                p.drawText(fr, Qt.AlignLeft | Qt.AlignVCenter, "   ".join(keys))
+                if not a.get("busy") and d.get("source"):
+                    info = d["source"] + (f" · {d['ms']} ms" if d.get("ms") else " · önbellekten")
+                    p.drawText(fr, Qt.AlignRight | Qt.AlignVCenter, info)
+            cy += h
+        p.restore()
 
     def _paint_card(self, p: QPainter):
         c = self.card
@@ -483,9 +692,13 @@ class RegionSelector(QWidget):
     """Fareyle sürükleyerek altyazı/diyalog bölgesi seç. ESC iptal."""
     selected = Signal(object)  # (x, y, w, h) fiziksel veya None
 
-    def __init__(self, smap: ScreenMap):
+    def __init__(self, smap: ScreenMap,
+                 message="Çevrilecek bölgeyi (altyazı / diyalog kutusu) fareyle seç   ·   ESC: iptal",
+                 color=T.PINK):
         super().__init__(None)
         self.smap = smap
+        self.message = message
+        self.color = color
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setGeometry(smap.geo)
@@ -536,7 +749,7 @@ class RegionSelector(QWidget):
         p.fillRect(self.rect(), QColor(20, 4, 14, 120))
         f = _font(15, QFont.DemiBold)
         p.setFont(f)
-        msg = "Çevrilecek bölgeyi (altyazı / diyalog kutusu) fareyle seç   ·   ESC: iptal"
+        msg = self.message
         fm = QFontMetrics(f)
         tw = fm.horizontalAdvance(msg) + 48
         pill = QRectF((self.width() - tw) / 2, 36, tw, fm.height() + 20)
@@ -550,7 +763,7 @@ class RegionSelector(QWidget):
             p.setCompositionMode(QPainter.CompositionMode_Clear)
             p.fillRect(r, Qt.transparent)
             p.setCompositionMode(QPainter.CompositionMode_SourceOver)
-            p.setPen(QPen(QColor(T.PINK), 2))
+            p.setPen(QPen(QColor(self.color), 2))
             p.drawRoundedRect(r, 4, 4)
             p.setFont(_font(10, QFont.DemiBold))
             p.setPen(QColor(T.GOLD))
