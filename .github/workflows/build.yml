@@ -27,7 +27,7 @@ jobs:
           --hidden-import winrt.windows.foundation.collections run.py
       - name: Zip
         run: Compress-Archive -Path dist\OyunCevirmen -DestinationPath OyunCevirmen-windows.zip
-      - name: "Son sürüm" olarak yayınla
+      - name: Son sürüm olarak yayınla
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
