@@ -6,18 +6,29 @@ yerel bir yapay zekâ ile olur. Ücretsizdir ve internet gerektirmez.
 
 ## Ne yapıyor?
 
+### Oyunun içinde
 | Özellik | Nasıl kullanılır |
 |---|---|
-| **Kelimeye bak** | **ALT** tuşunu basılı tut ve fareyi bir kelimenin üstüne getir. Bir kart açılır: o cümledeki anlamı, diğer anlamları, okunuşu, kısa açıklaması ve cümlenin Türkçesi. |
-| **Tarama modu** | **F8** ile açılır. Ekran sürekli taranır ve senin için **zor olabilecek kelimelerin** altı sarıyla çizilir. Fareyle üstüne gelince anlamı açılır. Bu kelimelerin anlamları önceden hazırlandığı için kart anında görünür. |
-| **Altyazı / diyalog çevirisi** | **F9** ile ekranda bir bölge seç (altyazı satırı, diyalog kutusu, görev metni). O bölgedeki yazı değiştikçe Türkçesi hemen altında çıkar. **F10** ile açıp kapatılır. |
-| **Biliyorum** | Kart açıkken **F3**'e bas. O kelime bir daha işaretlenmez. Uygulama zamanla senin seviyeni öğrenir. |
-| **Kartı kapat** | **F4** |
-| **Kelime listem** | Saatin yanındaki sarı **Ç** simgesine sağ tıkla → *Kelime listem*. Baktığın bütün kelimeler, kaç kez baktığın ve geçtikleri cümleler burada. Listeyi **CSV olarak dışa aktarıp Anki veya Quizlet'e** yükleyebilirsin. |
+| **Basılı tut & bak** | **ALT**'ı basılı tut, fareyi bir kelimeye getir. Kartta o cümledeki anlamı, diğer anlamları, okunuşu, seviyesi (A1–C2), kısa açıklama ve cümlenin Türkçesi var. Yapay zekâ yazdıkça kart dolar, beklemezsin. |
+| **Tarama modu** | **F8**. Ekranı okur, **senin seviyene göre** zor kelimeleri renkli işaretler (B2 sarı, C1 turuncu, C2 pembe). Üstüne gelince kart açılır; çeviriler önceden hazırlanır. |
+| **Altyazı çevirisi** | **F9** ile diyalog kutusunu/altyazıyı seç, **F10** aç/kapa. Yazı değiştikçe Türkçesi altında akarak belirir. |
+| **Biliyorum / Dinle / Kapat** | Kart açıkken **F3** biliyorum (bir daha işaretlenmez), **F5** sesli oku, **F4** kapat. |
+| **Duraklat** | **F7** — her şeyi anında durdurur/devam ettirir. |
 
-Bütün tuşlar ve ayarlar: **Ç simgesi → Ayarlar**.
+### Ana pencerede
+* **Ana Sayfa** — modları aç/kapa, yapay zekâ ve OCR durumu, bugün kaç kelimeye baktığın, gün serisi 🔥, son baktıkların.
+* **Kelimelerim** — arama, filtre (öğreniyorum / biliyorum), kelime detayı, sesli okuma, **CSV (Anki/Quizlet)**.
+* **Tekrar Et** — baktığın kelimeler aralıklı tekrar ile karşına gelir (10 dk → 1 gün → 3 gün → 1 hafta → 16 gün → 35 gün). 6. kutuya ulaşan kelime "biliyorum"a geçer. Kısayollar: Boşluk, 1, 2, 3.
+* **Hızlı Çeviri** — oyun dışında kelime ya da metin yapıştır, anında çevir.
+* **Ayarlar** — her şey anında kaydedilir:
+  * Yapay zekâ modelini **uygulamanın içinden indir** ve seç (cmd'ye gerek yok), hedef dil, hız/kalite.
+  * **İngilizce seviyen** (A1–C2) — örnek kelimelerle canlı önizleme.
+  * Tuşları **"tıkla → bas"** ile değiştir (farenin yan tuşları dahil).
+  * Vurgu stili (altı çizili / kutu / parlama), renkler, kart konumu, yazı boyutları.
+  * Sesli telaffuz, Windows ile başlat.
+* **Hakkında** — tek tıkla güncelleme.
 
----
+Pencereyi kapatınca uygulama saatin yanında (sistem tepsisinde) çalışmaya devam eder.
 
 ## En kolay yol: hazır exe
 **Releases → Son sürüm** sayfasından `OyunCevirmen-windows.zip` dosyasını indir, aç ve `OyunCevirmen\OyunCevirmen.exe`'yi çalıştır.
@@ -41,10 +52,8 @@ Bu klasördeki **`install.bat`** dosyasına çift tıkla. Gerekli her şeyi `.ve
 
 ### 3) Yerel yapay zekâ: Ollama (önerilir)
 1. https://ollama.com/download adresinden Ollama'yı kur. Arka planda kendiliğinden çalışır.
-2. Bir komut satırı (cmd) aç ve modeli indir:
-   ```
-   ollama pull gemma3:12b
-   ```
+2. Uygulamada **Ayarlar → Yapay Zekâ → Önerilen modeller** bölümünden bir modele **İndir** de (ya da cmd'de
+   `ollama pull gemma3:12b`).
 
 **Hangi modeli seçmeli?** i9-12950HX bir dizüstü işlemcisi. Dizüstü RTX 3080 Ti'lerde genellikle **16 GB VRAM** olur.
 Bunu Görev Yöneticisi → Performans → GPU → "Ayrılmış GPU belleği" satırından kontrol edebilirsin.
@@ -57,8 +66,8 @@ Oyun da VRAM kullandığı için:
 | `gemma3:27b` | ~17 GB | En yüksek kalite, ama oyunla birlikte yer kalmayabilir. Hafif oyunlarda veya gerçekten 24 GB varsa. |
 | `qwen3:14b`, `qwen3:8b` | 9 / 5 GB | Alternatif. Hangisini daha çok beğenirsen. |
 
-Ollama kütüphanesinde daha yeni bir model çıkarsa (https://ollama.com/library) `ollama pull <ad>` ile indir
-ve adını Ayarlar'daki "Ollama modeli" kutusuna yaz. Hepsi bu.
+Ollama kütüphanesinde daha yeni bir model çıkarsa (https://ollama.com/library) `ollama pull <ad>` ile indir;
+Ayarlar'daki "Kullanılan model" listesinde görünür.
 
 > Ollama kurulu değilse veya kapalıysa uygulama **ücretsiz Google Çeviri'ye** geçer (internet gerekir).
 

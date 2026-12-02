@@ -1,6 +1,5 @@
-"""Oyun Çevirmen — ana kontrolcü: kısayollar, tarama, çeviri işleri, sistem tepsisi."""
+"""Oyun Çevirmen — ana kontrolcü: kısayollar, tarama, çeviri kuyrukları, sistem tepsisi, ana pencere."""
 from __future__ import annotations
-import itertools
 import os
 import queue
 import sys
@@ -9,47 +8,83 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap, QGuiApplication
-from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QMessageBox
+from PySide6.QtCore import QLocale, QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QGuiApplication
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
-from . import winapi, capture
-from .config import Config, data_dir
-from .ocr import create_backend, english_tokens, word_at, sentence_context
+from . import capture, winapi
+from . import theme as T
+from .config import Config, data_dir, level_threshold
+from .ocr import create_backend, english_tokens, sentence_context, word_at
 from .overlay import Overlay, RegionSelector, ScreenMap
 from .translator import Translator
+from .updater import Updater, is_frozen
 from .vocab import Vocab
-from .windows import VocabWindow, SettingsDialog
-from .updater import Updater, current_version, is_frozen
 
 
 class Bus(QObject):
     """Arka plan thread'lerinden arayüze sinyal köprüsü."""
     inspect_done = Signal(object)    # (token, word_dict | None)
     lookup_done = Signal(object)     # (key, result | Exception)
-    scan_done = Signal(object)       # list[hard word dict]
+    lookup_partial = Signal(object)  # (key, yarım sonuç)
+    scan_done = Signal(object)
     region_done = Signal(object)     # (state, text)
     status = Signal(str)
+    state = Signal()                 # mod/durum değişti -> pencereyi yenile
+    history = Signal()               # kelime listesi değişti
 
 
-class LookupQueue:
-    """Öncelikli çeviri kuyruğu: kullanıcının baktığı kelime (0) önceden-getirme işlerinden (5) önce."""
+class LookupWorkers:
+    """İki ayrı kuyruk:
+       * kullanıcı: en son bakılan kelime önce (LIFO), eskiler atılır -> fareyi gezdirince bekleme birikmez
+       * önceden-getirme: sadece kullanıcı isteği yokken çalışır
+    """
 
-    def __init__(self, fn, workers=2):
-        self.q: queue.PriorityQueue = queue.PriorityQueue()
+    def __init__(self, fn):
         self.fn = fn
-        self.seq = itertools.count()
-        for _ in range(workers):
-            threading.Thread(target=self._run, daemon=True).start()
+        self.user: list = []
+        self.cv = threading.Condition()
+        self.user_idle = threading.Event()
+        self.user_idle.set()
+        self.pre: queue.Queue = queue.Queue()
+        threading.Thread(target=self._user_loop, daemon=True, name="lookup-user").start()
+        threading.Thread(target=self._pre_loop, daemon=True, name="lookup-prefetch").start()
 
-    def put(self, prio, *args):
-        self.q.put((prio, next(self.seq), args))
+    def put_user(self, *args):
+        with self.cv:
+            self.user.append(args)
+            del self.user[:-3]
+            self.user_idle.clear()
+            self.cv.notify()
 
-    def _run(self):
+    def put_prefetch(self, *args):
+        self.pre.put(args)
+
+    def clear_prefetch(self):
+        try:
+            while True:
+                self.pre.get_nowait()
+        except queue.Empty:
+            pass
+
+    def _user_loop(self):
         while True:
-            _, _, args = self.q.get()
+            with self.cv:
+                while not self.user:
+                    self.user_idle.set()
+                    self.cv.wait()
+                args = self.user.pop()
             try:
-                self.fn(*args)
+                self.fn(*args, True)
+            except Exception:
+                traceback.print_exc()
+
+    def _pre_loop(self):
+        while True:
+            args = self.pre.get()
+            self.user_idle.wait()
+            try:
+                self.fn(*args, False)
             except Exception:
                 traceback.print_exc()
 
@@ -59,13 +94,16 @@ def wkey(word: str, ctx: str) -> str:
 
 
 class App:
-    def __init__(self, qapp: QApplication):
+    def __init__(self, qapp: QApplication, start_hidden=False):
         self.qapp = qapp
         self.cfg = Config()
         self.vocab = Vocab(os.path.join(data_dir(), "vocab.db"))
         self.tr = Translator(self.cfg, self.vocab)
         self.bus = Bus()
         self.ocr = None
+        self.ocr_status = ""
+        self.icon = T.app_icon()
+        self._tts = None
 
         screen = QGuiApplication.primaryScreen()
         self.mon = capture.primary_monitor()
@@ -76,15 +114,18 @@ class App:
         self.selector.selected.connect(self.on_region_selected)
 
         # durum
-        self.results: dict[str, dict] = {}       # wkey -> sonuç
+        self.paused = False
+        self.hotkeys_suspended = False
+        self.results: dict[str, dict] = {}
         self.pending: set[str] = set()
         self.card_key: str | None = None
         self.card_word: dict | None = None
         self.card_from_hover = False
+        self.card_t = 0.0
         self.scan_on = False
         self.scan_busy = False
         self.scan_sig = None
-        self.scan_lines = []
+        self.scan_lines: list[dict] = []
         self.hard_words: list[dict] = []
         self.hover_cand = None
         self.hover_since = 0.0
@@ -104,104 +145,217 @@ class App:
         self.exec_inspect = ThreadPoolExecutor(1, thread_name_prefix="inspect")
         self.exec_scan = ThreadPoolExecutor(1, thread_name_prefix="scan")
         self.exec_region = ThreadPoolExecutor(1, thread_name_prefix="region")
-        self.lookups = LookupQueue(self._do_lookup, workers=2)
+        self.lookups = LookupWorkers(self._do_lookup)
 
         b = self.bus
         b.inspect_done.connect(self.on_inspect_done)
         b.lookup_done.connect(self.on_lookup_done)
+        b.lookup_partial.connect(self.on_lookup_partial)
         b.scan_done.connect(self.on_scan_done)
         b.region_done.connect(self.on_region_done)
         b.status.connect(self.on_status)
 
         self.overlay.set_region(self.region, False)
-        self.updater = Updater(self.overlay.toast)
+        self.updater = Updater(self.toast)
         self._build_tray()
+
+        from .dashboard import MainWindow
+        self.window = MainWindow(self)
+        if self.cfg["show_window_on_start"] and not start_hidden:
+            self.window.show()
         if is_frozen():
             QTimer.singleShot(8000, lambda: self.updater.check(silent=True))
+        if self.cfg["autostart"]:
+            self.set_autostart(True)
 
         self.poll = QTimer(interval=25, timeout=self.tick)
         self.poll.start()
         self.scan_timer = QTimer(interval=self.cfg["scan_interval_ms"], timeout=self.scan_tick)
         self.region_timer = QTimer(interval=self.cfg["region_interval_ms"], timeout=self.region_tick)
+        self._ollama_timer = QTimer(interval=20000, timeout=self._recheck_ollama)
+        self._ollama_timer.start()
 
         threading.Thread(target=self._startup, daemon=True).start()
 
     # ------------------------------------------------------------------ başlangıç
-    def _startup(self):
+    def _init_ocr(self):
         try:
             self.ocr = create_backend(self.cfg["ocr_engine"], self.cfg["ocr_language"])
-            msg = f"OCR: {self.ocr.name}"
+            names = {"windows": "Windows OCR", "rapidocr": "RapidOCR"}
+            self.ocr_status = f"{names.get(self.ocr.name, self.ocr.name)} hazır."
             if getattr(self.ocr, "lang_ok", True) is False:
-                msg += " (İngilizce OCR paketi yok! README'ye bak)"
+                self.ocr_status += (" ⚠ İngilizce OCR dil paketi yok — okuma kalitesi düşük olabilir. "
+                                    "Klasördeki install_english_ocr.bat ile kur.")
         except Exception as e:
             traceback.print_exc()
-            msg = f"OCR açılamadı: {e}"
-        self.bus.status.emit(msg)
+            self.ocr = None
+            self.ocr_status = f"OCR açılamadı: {e}"
+
+    def _startup(self):
+        self._init_ocr()
         if self.cfg["translator"] == "ollama":
-            self.bus.status.emit(self.tr.check_ollama())
-            if self.tr.ollama_ok:
-                self.tr.warmup()
-        else:
-            self.bus.status.emit("Çeviri: Google (ücretsiz)")
+            self.tr.check_ollama()
+        self.bus.state.emit()
         k = self.cfg
-        self.bus.status.emit(f"Hazır!  {k['key_inspect_hold']} basılı: kelime  ·  {k['key_scan_toggle']}: tarama  ·  "
-                             f"{k['key_region_select']}/{k['key_region_toggle']}: altyazı bölgesi")
+        ai = f"AI: {self.tr.model}" if self.tr.ollama_ok else (
+            "Google Çeviri" if k["translator"] == "google" else "Yapay zekâ kapalı → Google")
+        self.bus.status.emit(f"✓ Hazır  ·  {ai}  ·  {k['key_inspect_hold']} basılı: kelime  ·  "
+                             f"{k['key_scan_toggle']}: tarama")
+        if self.tr.ollama_ok:
+            self.tr.warmup()
+
+    def _recheck_ollama(self):
+        """Ollama sonradan açılırsa/kapanırsa durumu güncel tut."""
+        if self.cfg["translator"] != "ollama" or self.tr.ollama_ok:
+            return
+        before = self.tr.ollama_ok
+
+        def job():
+            self.tr.check_ollama()
+            if self.tr.ollama_ok != before:
+                self.bus.state.emit()
+                if self.tr.ollama_ok:
+                    self.bus.status.emit(f"✓ Yapay zekâ bağlandı: {self.tr.model}")
+                    self.tr.warmup()
+        threading.Thread(target=job, daemon=True).start()
 
     def on_status(self, msg):
         print(msg)
-        self.overlay.toast(msg, 3500)
+        self.toast(msg, 3500)
         self.tray.setToolTip("Oyun Çevirmen\n" + msg[:120])
+
+    def toast(self, msg, ms=2400):
+        self.overlay.toast(msg, ms)
 
     # ------------------------------------------------------------------ tepsi
     def _build_tray(self):
-        pm = QPixmap(64, 64); pm.fill(Qt.transparent)
-        p = QPainter(pm); p.setRenderHint(QPainter.Antialiasing)
-        p.setBrush(QColor("#ffb300")); p.setPen(Qt.NoPen); p.drawRoundedRect(2, 2, 60, 60, 14, 14)
-        p.setPen(QColor("#1b1f27")); p.setFont(QFont("Segoe UI", 30, QFont.Black))
-        p.drawText(pm.rect(), Qt.AlignCenter, "Ç"); p.end()
-        self.icon = QIcon(pm)
         self.qapp.setWindowIcon(self.icon)
         self.tray = QSystemTrayIcon(self.icon)
         m = QMenu()
-        self.act_scan = QAction("Tarama modu", m, checkable=True, triggered=lambda: self.toggle_scan())
-        self.act_region = QAction("Bölge çevirisi", m, checkable=True, triggered=lambda: self.toggle_region())
+        m.addAction("Oyun Çevirmen'i aç", lambda: self.window.go("home"))
+        m.addSeparator()
+        self.act_scan = QAction("Tarama modu", m, checkable=True)
+        self.act_scan.triggered.connect(lambda: self.toggle_scan())
+        self.act_region = QAction("Altyazı çevirisi", m, checkable=True)
+        self.act_region.triggered.connect(lambda: self.toggle_region())
+        self.act_pause = QAction("Duraklat", m, checkable=True)
+        self.act_pause.triggered.connect(lambda: self.toggle_pause())
         m.addAction(self.act_scan)
         m.addAction(self.act_region)
-        m.addAction("Bölge seç…", self.select_region)
+        m.addAction("Altyazı bölgesi seç…", self.select_region)
+        m.addAction(self.act_pause)
         m.addSeparator()
-        m.addAction("Kelime listem", self.open_vocab)
-        m.addAction("Ayarlar", self.open_settings)
-        m.addAction(f"Güncellemeleri kontrol et  (sürüm {current_version()})",
-                    lambda: self.updater.check(silent=False))
-        m.addAction("Ayar klasörünü aç", lambda: os.startfile(data_dir()) if hasattr(os, "startfile") else None)
+        m.addAction("Kelimelerim", lambda: self.window.go("vocab"))
+        m.addAction("Tekrar et", lambda: self.window.go("review"))
+        m.addAction("Ayarlar", lambda: self.window.go("settings"))
+        m.addAction("Güncellemeleri kontrol et", lambda: self.updater.check(silent=False))
         m.addSeparator()
         m.addAction("Çıkış", self.quit)
         self.tray.setContextMenu(m)
         self.tray.setToolTip("Oyun Çevirmen")
+        self.tray.activated.connect(self._tray_activated)
         self.tray.show()
         self._menu = m
 
-    def open_vocab(self):
-        self._vw = VocabWindow(self.vocab)
-        self._vw.show(); self._vw.raise_(); self._vw.activateWindow()
-
-    def open_settings(self):
-        dlg = SettingsDialog(self.cfg, self.tr.status)
-        old_ocr = self.cfg["ocr_engine"]
-        if dlg.exec():
-            dlg.apply()
-            self.scan_timer.setInterval(self.cfg["scan_interval_ms"])
-            self.tr.ollama_ok = None
-            self.results.clear()
-            if self.cfg["ocr_engine"] != old_ocr:
-                self.ocr = None
-            threading.Thread(target=self._startup, daemon=True).start()
-            self.scan_sig = None
+    def _tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            if self.window.isVisible() and not self.window.isMinimized():
+                self.window.hide()
+            else:
+                self.window.show_front()
 
     def quit(self):
         self.tray.hide()
         self.qapp.quit()
         os._exit(0)
+
+    def _sync_actions(self):
+        self.act_scan.setChecked(self.scan_on)
+        self.act_region.setChecked(self.region_on)
+        self.act_pause.setChecked(self.paused)
+        self.bus.state.emit()
+
+    # ------------------------------------------------------------------ ayarlar
+    def on_setting_changed(self, key):
+        if key == "scan_interval_ms":
+            self.scan_timer.setInterval(int(self.cfg[key]))
+        elif key == "ocr_engine":
+            self.ocr = None
+            self.ocr_status = "Yeniden başlatılıyor…"
+
+            def job():
+                self._init_ocr()
+                self.bus.state.emit()
+            threading.Thread(target=job, daemon=True).start()
+        elif key in ("translator", "ollama_model", "target_lang", "show_context_translation"):
+            self.results.clear()
+            self.tr.ollama_ok = None
+            self.lookups.clear_prefetch()
+
+            def job():
+                if self.cfg["translator"] == "ollama":
+                    self.tr.check_ollama()
+                    self.tr.warmup()
+                self.bus.state.emit()
+            threading.Thread(target=job, daemon=True).start()
+        elif key in ("level",):
+            self.scan_sig = None
+        elif key == "autostart":
+            self.set_autostart(bool(self.cfg[key]))
+        self.overlay.update()
+        self.bus.state.emit()
+
+    def set_autostart(self, on: bool):
+        if sys.platform != "win32":
+            return
+        try:
+            import winreg
+            k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0,
+                               winreg.KEY_SET_VALUE)
+            if on:
+                if is_frozen():
+                    cmd = f'"{sys.executable}" --tray'
+                else:
+                    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+                    run = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "run.py")
+                    cmd = f'"{pyw}" "{run}" --tray'
+                winreg.SetValueEx(k, "OyunCevirmen", 0, winreg.REG_SZ, cmd)
+            else:
+                try:
+                    winreg.DeleteValue(k, "OyunCevirmen")
+                except FileNotFoundError:
+                    pass
+            winreg.CloseKey(k)
+        except Exception as e:
+            print("autostart hatası:", e)
+
+    def on_vocab_changed(self):
+        self.hard_words = [h for h in self.hard_words if not self.vocab.is_known(h["word"])]
+        self._update_highlights()
+        self.scan_sig = None
+        self.bus.history.emit()
+
+    # ------------------------------------------------------------------ ses
+    def speak(self, text: str):
+        if not text or not self.cfg["tts_enabled"]:
+            return
+        try:
+            if self._tts is None:
+                from PySide6.QtTextToSpeech import QTextToSpeech
+                self._tts = QTextToSpeech()
+                locs = [l for l in self._tts.availableLocales() if l.language() == QLocale.English]
+                us = [l for l in locs if l.territory() == QLocale.UnitedStates]
+                if us or locs:
+                    self._tts.setLocale((us or locs)[0])
+                else:
+                    self.toast("İngilizce ses bulunamadı — Windows Ayarlar › Saat ve dil › Konuşma'dan ekleyebilirsin",
+                               4500)
+                self._tts.setRate(-0.1)
+            self._tts.stop()
+            self._tts.say(text)
+        except Exception as e:
+            print("TTS hatası:", e)
+            self.toast("Sesli okuma kullanılamıyor")
 
     # ------------------------------------------------------------------ kısayollar
     def pressed(self, name_key: str) -> bool:
@@ -221,7 +375,18 @@ class App:
         except ValueError:
             return False
 
+    KEYS = ("key_pause", "key_scan_toggle", "key_region_select", "key_region_toggle", "key_mark_known",
+            "key_hide_card", "key_speak")
+
     def tick(self):
+        if self.hotkeys_suspended:
+            for k in self.KEYS:
+                self.pressed(k)  # durumu güncelle, tetikleme
+            return
+        if self.pressed("key_pause"):
+            self.toggle_pause()
+        if self.paused:
+            return
         if self.pressed("key_scan_toggle"):
             self.toggle_scan()
         if self.pressed("key_region_select"):
@@ -232,19 +397,22 @@ class App:
             self.mark_card_known()
         if self.pressed("key_hide_card"):
             self.hide_card()
+        if self.pressed("key_speak") and self.card_word:
+            self.speak(self.card_word["word"])
 
         cx, cy = winapi.cursor_pos()
         now = time.time()
+        inspect_held = self.held("key_inspect_hold")
 
         # 1) Basılı tut -> imlecin altındaki herhangi bir kelime
-        if self.held("key_inspect_hold"):
+        if inspect_held:
             moved = self.last_inspect_pos is None or \
                 abs(cx - self.last_inspect_pos[0]) + abs(cy - self.last_inspect_pos[1]) > 12
-            if moved and not self.inspect_busy and now - self.last_inspect_t > 0.12:
-                # Önce tarama sonuçlarında ara (anında), yoksa imleç çevresini OCR'la
-                hit = self._hit_scan(cx, cy, any_word=True)
+            if moved and not self.inspect_busy and now - self.last_inspect_t > 0.1:
+                hit = self._hit_scan(cx, cy, any_word=True)  # tarama sonuçlarında varsa OCR'a gerek yok
                 if hit:
-                    self.show_word(hit, from_hover=False)
+                    if wkey(hit["word"], hit["context"]) != self.card_key:
+                        self.show_word(hit, from_hover=False)
                     self.last_inspect_pos = (cx, cy)
                 else:
                     self.start_inspect(cx, cy)
@@ -252,7 +420,7 @@ class App:
             self.last_inspect_pos = None
 
         # 2) Tarama modunda zor kelimenin üstünde bekle -> kart
-        if self.scan_on and not self.held("key_inspect_hold"):
+        if self.scan_on and not inspect_held:
             hit = self._hit_scan(cx, cy, any_word=False)
             if hit:
                 k = wkey(hit["word"], hit["context"])
@@ -261,23 +429,83 @@ class App:
                     self.overlay.set_hover(hit["box"])
                 elif now - self.hover_since >= self.cfg["hover_dwell_ms"] / 1000 and self.card_key != k:
                     self.show_word(hit, from_hover=True)
-            else:
-                if self.hover_cand is not None:
-                    self.hover_cand = None
-                    if not self.card:
-                        self.overlay.set_hover(None)
+            elif self.hover_cand is not None:
+                self.hover_cand = None
+                if not self.overlay.card:
+                    self.overlay.set_hover(None)
 
         # 3) Kartı otomatik kapat
-        if self.card:
+        if self.overlay.card and self.card_word:
             ax, ay, aw, ah = self.card_word["box"]
             far = not (ax - 160 <= cx <= ax + aw + 160 and ay - 120 <= cy <= ay + ah + 120)
             expired = (now - self.card_t) * 1000 > self.cfg["card_autohide_ms"]
-            if (self.card_from_hover and far) or (expired and far and not self.held("key_inspect_hold")):
+            if (self.card_from_hover and far) or (expired and far and not inspect_held):
                 self.hide_card()
 
-    @property
-    def card(self):
-        return self.overlay.card is not None
+    # ------------------------------------------------------------------ modlar
+    def toggle_pause(self):
+        self.paused = not self.paused
+        self.overlay.paused = self.paused
+        if self.paused:
+            self.hide_card()
+            self.toast(f"⏸ Duraklatıldı — devam için {self.cfg['key_pause']}")
+        else:
+            self.scan_sig = None
+            self.toast("▶ Devam ediyor")
+        self.overlay.update()
+        self._sync_actions()
+
+    def toggle_scan(self):
+        self.scan_on = not self.scan_on
+        if self.scan_on:
+            self.scan_sig = None
+            self.scan_timer.start()
+            self.scan_tick()
+            self.toast(f"🔍 Tarama modu AÇIK — seviyen {self.cfg['level']}, zor kelimelerin üstüne gel")
+        else:
+            self.scan_timer.stop()
+            self.hard_words = []
+            self.scan_lines = []
+            self.lookups.clear_prefetch()
+            self._update_highlights()
+            self.overlay.set_hover(None)
+            self.toast("Tarama modu kapalı")
+        self._sync_actions()
+
+    def select_region(self):
+        self.selector.start()
+
+    def on_region_selected(self, rect):
+        if rect is None:
+            self.toast("Bölge seçimi iptal")
+            return
+        self.region = rect
+        self.cfg["region"] = list(rect)
+        self.cfg.save()
+        self.overlay.set_region(rect, self.region_on)
+        if not self.region_on:
+            self.toggle_region()
+        else:
+            self.region_sig = None
+
+    def toggle_region(self):
+        if not self.region:
+            self.toast(f"Önce {self.cfg['key_region_select']} ile altyazı bölgesini seç")
+            self.select_region()
+            self._sync_actions()
+            return
+        self.region_on = not self.region_on
+        self.overlay.set_region(self.region, self.region_on)
+        if self.region_on:
+            self.region_sig = None
+            self.region_last_raw = ""
+            self.region_shown_src = ""
+            self.region_timer.start()
+            self.toast("💬 Altyazı çevirisi AÇIK")
+        else:
+            self.region_timer.stop()
+            self.toast("Altyazı çevirisi kapalı")
+        self._sync_actions()
 
     # ------------------------------------------------------------------ kart / kelime çevirisi
     def show_word(self, wd: dict, from_hover: bool):
@@ -285,50 +513,87 @@ class App:
         self.card_key, self.card_word, self.card_from_hover = k, wd, from_hover
         self.card_t = time.time()
         self.overlay.set_hover(wd["box"])
-        res = self.results.get(k)
-        if isinstance(res, dict):
-            self.overlay.show_card(wd["box"], "ok", res)
-            self._remember(res)
-        else:
-            self.overlay.show_card(wd["box"], "loading", {"word": wd["word"]})
-            self.request_lookup(wd["word"], wd["context"], prio=0)
-
-    def request_lookup(self, word, ctx, prio):
-        k = wkey(word, ctx)
-        if k in self.pending or isinstance(self.results.get(k), dict):
+        base = {"word": wd["word"], "level": self.vocab.level(wd["word"]),
+                "count": self.vocab.lookup_count(wd["word"])}
+        res = self.results.get(k) or self.tr.cached_word(wd["word"], wd["context"])
+        if res:
+            self.results[k] = res
+            self._show_result(res)
             return
-        self.pending.add(k)
-        self.lookups.put(prio, k, word, ctx)
+        peek = self.tr.peek_word(wd["word"])
+        if peek:  # başka bir cümledeki anlamını hemen göster, doğrusu gelince güncellenir
+            data = {**base, **{f: peek.get(f) for f in ("in_context", "lemma", "pos", "ipa", "meanings")}}
+            self.overlay.show_card(wd["box"], data, busy=True)
+        else:
+            self.overlay.show_card(wd["box"], base, busy=True)
+        self.request_lookup(wd["word"], wd["context"], user=True)
 
-    def _do_lookup(self, k, word, ctx):
+    def _show_result(self, res):
+        count = self._remember(res)
+        data = {**res, "level": self.vocab.level(res.get("word", "")), "count": count}
+        self.overlay.show_card(self.card_word["box"], data, busy=False)
+        if self.cfg["tts_auto"]:
+            self.speak(res.get("word", ""))
+
+    def request_lookup(self, word, ctx, user: bool):
+        k = wkey(word, ctx)
+        if k in self.results:
+            return
+        if user:
+            self.lookups.put_user(k, word, ctx)
+        elif k not in self.pending:
+            self.pending.add(k)
+            self.lookups.put_prefetch(k, word, ctx)
+
+    def _do_lookup(self, k, word, ctx, interactive):
+        if k in self.results:
+            if interactive:
+                self.bus.lookup_done.emit((k, self.results[k]))
+            return
         try:
-            res = self.tr.lookup_word(word, ctx)
+            cb = (lambda part: self.bus.lookup_partial.emit((k, part))) if interactive else None
+            res = self.tr.lookup_word(word, ctx, on_partial=cb)
         except Exception as e:
             res = e
         self.bus.lookup_done.emit((k, res))
+
+    def on_lookup_partial(self, payload):
+        k, part = payload
+        if k == self.card_key and self.card_word:
+            data = {"word": self.card_word["word"], "level": self.vocab.level(self.card_word["word"]),
+                    "count": self.vocab.lookup_count(self.card_word["word"]), **part}
+            self.overlay.show_card(self.card_word["box"], data, busy=True)
 
     def on_lookup_done(self, payload):
         k, res = payload
         self.pending.discard(k)
         if isinstance(res, Exception):
-            if k == self.card_key:
-                self.overlay.show_card(self.card_word["box"], "error",
-                                       {"word": self.card_word["word"], "error": str(res)})
+            if k == self.card_key and self.card_word:
+                self.overlay.show_card(self.card_word["box"], {"word": self.card_word["word"]}, error=str(res))
             return
         self.results[k] = res
-        if k == self.card_key:
-            self.overlay.show_card(self.card_word["box"], "ok", res)
-            self._remember(res)
+        if k == self.card_key and self.card_word:
+            self._show_result(res)
 
-    def _remember(self, res):
-        if getattr(self, "_last_remembered", None) == id(res):
-            return
-        self._last_remembered = id(res)
+    def remember(self, res) -> int:
+        """Kelimeyi geçmişe ekle (dışarıdan, örn. Hızlı Çeviri)."""
+        self._last_remembered = None
+        return self._remember(res)
+
+    def _remember(self, res) -> int:
+        word = res.get("word", "")
+        if not word:
+            return 0
+        key = (word.lower(), res.get("context", ""))
+        if getattr(self, "_last_remembered", None) == key:
+            return self.vocab.lookup_count(word)
+        self._last_remembered = key
         meaning = res.get("in_context", "")
         if res.get("meanings"):
             meaning += " (" + ", ".join(res["meanings"][:3]) + ")"
-        threading.Thread(target=self.vocab.add_history, daemon=True,
-                         args=(res.get("word", ""), res.get("lemma", ""), meaning, res.get("context", ""))).start()
+        count = self.vocab.add_history(word, res.get("lemma", ""), meaning, res.get("context", ""))
+        self.bus.history.emit()
+        return count
 
     def hide_card(self):
         self.card_key = None
@@ -341,10 +606,9 @@ class App:
         w = self.card_word["word"]
         res = self.results.get(self.card_key) or {}
         self.vocab.mark_known(w, res.get("lemma", ""))
-        self.hard_words = [h for h in self.hard_words if not self.vocab.is_known(h["word"])]
-        self.overlay.set_highlights([h["box"] for h in self.hard_words])
         self.hide_card()
-        self.overlay.toast(f"✓ '{w}' artık biliniyor — bir daha işaretlenmeyecek")
+        self.on_vocab_changed()
+        self.toast(f"✓ '{w}' artık biliniyor — bir daha işaretlenmeyecek")
 
     # ------------------------------------------------------------------ basılı-tut OCR
     def start_inspect(self, cx, cy):
@@ -375,31 +639,14 @@ class App:
     def on_inspect_done(self, payload):
         token, result = payload
         self.inspect_busy = False
-        if token != self.inspect_token:
+        if token != self.inspect_token or not result:
             return
-        if result:
-            if wkey(result["word"], result["context"]) != self.card_key:
-                self.show_word(result, from_hover=False)
+        if wkey(result["word"], result["context"]) != self.card_key:
+            self.show_word(result, from_hover=False)
 
     # ------------------------------------------------------------------ tarama modu
-    def toggle_scan(self):
-        self.scan_on = not self.scan_on
-        self.act_scan.setChecked(self.scan_on)
-        if self.scan_on:
-            self.scan_sig = None
-            self.scan_timer.start()
-            self.scan_tick()
-            self.overlay.toast("🔍 Tarama modu AÇIK — zor kelimelerin üstüne gel")
-        else:
-            self.scan_timer.stop()
-            self.hard_words = []
-            self.scan_lines = []
-            self.overlay.set_highlights([])
-            self.overlay.set_hover(None)
-            self.overlay.toast("Tarama modu kapalı")
-
     def scan_tick(self):
-        if self.scan_busy or self.ocr is None:
+        if self.scan_busy or self.ocr is None or self.paused:
             return
         self.scan_busy = True
         self.exec_scan.submit(self._scan_job)
@@ -415,19 +662,18 @@ class App:
                 return
             self.scan_sig = sig
             lines = self.ocr.recognize(img, off, self.cfg["scan_upscale"])
-            out = {"lines": lines, "words": []}
-            thr, mlen = self.cfg["rarity_threshold"], self.cfg["min_word_len"]
+            out = []
+            thr, mlen = level_threshold(self.cfg["level"]), self.cfg["min_word_len"]
             for ln in lines:
                 ctx = None
                 for i, wd in enumerate(ln.words):
                     tok = english_tokens(wd)
                     if not tok:
                         continue
-                    hard = self.vocab.is_hard(tok, thr, mlen, line_start=(i == 0))
+                    lvl = self.vocab.hard_level(tok, thr, mlen, line_start=(i == 0))
                     if ctx is None:
                         ctx = sentence_context(lines, ln)
-                    out["words"].append({"word": tok, "context": ctx, "box": (wd.x, wd.y, wd.w, wd.h),
-                                         "hard": hard})
+                    out.append({"word": tok, "context": ctx, "box": (wd.x, wd.y, wd.w, wd.h), "level": lvl})
         except Exception:
             traceback.print_exc()
         self.bus.scan_done.emit(out)
@@ -436,12 +682,20 @@ class App:
         self.scan_busy = False
         if out is None or not self.scan_on:
             return
-        self.scan_lines = out["words"]
-        self.hard_words = [w for w in out["words"] if w["hard"]]
-        self.overlay.set_highlights([w["box"] for w in self.hard_words])
+        self.scan_lines = out
+        self.hard_words = [w for w in out if w["level"]]
+        self._update_highlights()
         if self.cfg["prefetch"]:
-            for w in self.hard_words[:12]:
-                self.request_lookup(w["word"], w["context"], prio=5)
+            cx, cy = winapi.cursor_pos()
+
+            def dist(w):
+                x, y, ww, hh = w["box"]
+                return (x + ww / 2 - cx) ** 2 + (y + hh / 2 - cy) ** 2
+            for w in sorted(self.hard_words, key=dist)[:12]:
+                self.request_lookup(w["word"], w["context"], user=False)
+
+    def _update_highlights(self):
+        self.overlay.set_highlights([(w["box"], w["level"]) for w in self.hard_words])
 
     def _hit_scan(self, cx, cy, any_word: bool):
         src = self.scan_lines if any_word else self.hard_words
@@ -452,42 +706,8 @@ class App:
         return None
 
     # ------------------------------------------------------------------ bölge (altyazı) modu
-    def select_region(self):
-        self.selector.start()
-
-    def on_region_selected(self, rect):
-        if rect is None:
-            self.overlay.toast("Bölge seçimi iptal")
-            return
-        self.region = rect
-        self.cfg["region"] = list(rect)
-        self.cfg.save()
-        self.overlay.set_region(rect, self.region_on)
-        if not self.region_on:
-            self.toggle_region()
-        else:
-            self.region_sig = None
-
-    def toggle_region(self):
-        if not self.region:
-            self.overlay.toast(f"Önce {self.cfg['key_region_select']} ile bölge seç")
-            self.act_region.setChecked(False)
-            return
-        self.region_on = not self.region_on
-        self.act_region.setChecked(self.region_on)
-        self.overlay.set_region(self.region, self.region_on)
-        if self.region_on:
-            self.region_sig = None
-            self.region_last_raw = ""
-            self.region_shown_src = ""
-            self.region_timer.start()
-            self.overlay.toast("💬 Bölge çevirisi AÇIK")
-        else:
-            self.region_timer.stop()
-            self.overlay.toast("Bölge çevirisi kapalı")
-
     def region_tick(self):
-        if self.region_busy or self.ocr is None or not self.region_on:
+        if self.region_busy or self.ocr is None or not self.region_on or self.paused:
             return
         self.region_busy = True
         self.exec_region.submit(self._region_job, self.region)
@@ -497,21 +717,24 @@ class App:
             img, off = capture.grab(*region)
             sig = capture.frame_signature(img)
             if not capture.changed(self.region_sig, sig, 1.0):
-                self.bus.region_done.emit(("same", None)); return
+                self.bus.region_done.emit(("same", None))
+                return
             self.region_sig = sig
             lines = self.ocr.recognize(img, off, 1.5)
-            text = " ".join(l.text.strip() for l in sorted(lines, key=lambda l: (round(l.y / 8), l.x)))
-            text = " ".join(text.split())
+            text = " ".join(" ".join(l.text.split()) for l in lines)
             # Daktilo efekti için: aynı metin iki kez üst üste görülünce çevir
             if text != self.region_last_raw:
                 self.region_last_raw = text
-                self.region_sig = None  # bir sonraki karede tekrar oku
-                self.bus.region_done.emit(("same", None)); return
+                self.region_sig = None
+                self.bus.region_done.emit(("same", None))
+                return
             if not text or sum(c.isalpha() for c in text) < 3 or text == self.region_shown_src:
-                self.bus.region_done.emit(("same", None)); return
+                self.bus.region_done.emit(("same", None))
+                return
             self.region_shown_src = text
-            self.bus.region_done.emit(("busy", None))
-            out = self.tr.translate_text(text, self.region_history)
+            self.bus.region_done.emit(("busy", text))
+            out = self.tr.translate_text(text, self.region_history,
+                                         on_partial=lambda t: self.bus.region_done.emit(("partial", t)))
             self.region_history = (self.region_history + [text])[-3:]
             self.bus.region_done.emit(("ok", out))
         except Exception as e:
@@ -521,7 +744,11 @@ class App:
     def on_region_done(self, payload):
         state, text = payload
         if state == "busy":
-            self.overlay.set_subtitle(self.overlay.sub_text, busy=True)
+            self.overlay.set_subtitle(self.overlay.sub_text, src=text, busy=True)
+            return
+        if state == "partial":
+            if self.region_on:
+                self.overlay.set_subtitle(text, busy=True)
             return
         self.region_busy = False
         if not self.region_on:
@@ -534,6 +761,11 @@ class App:
 
 def setup_logging():
     log = os.path.join(data_dir(), "log.txt")
+    try:
+        if os.path.exists(log) and os.path.getsize(log) > 2_000_000:
+            os.replace(log, log + ".old")
+    except Exception:
+        pass
     if getattr(sys, "frozen", False) or sys.stdout is None:
         f = open(log, "a", encoding="utf-8", buffering=1)
         sys.stdout = sys.stderr = f
@@ -546,8 +778,9 @@ def main():
     qapp = QApplication(sys.argv)
     qapp.setQuitOnLastWindowClosed(False)
     qapp.setApplicationName("Oyun Çevirmen")
+    qapp.setStyleSheet(T.QSS)
     try:
-        app = App(qapp)
+        app = App(qapp, start_hidden="--tray" in sys.argv)
     except Exception as e:
         traceback.print_exc()
         QMessageBox.critical(None, "Oyun Çevirmen", f"Başlatılamadı:\n{e}")

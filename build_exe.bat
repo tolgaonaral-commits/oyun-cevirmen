@@ -9,6 +9,8 @@ if errorlevel 1 (echo HATA: PyInstaller kurulamadi. & pause & exit /b 1)
   --collect-data wordfreq ^
   --collect-submodules winrt ^
   --hidden-import winrt.windows.foundation.collections ^
+  --hidden-import PySide6.QtTextToSpeech ^
+  --icon assets\icon.ico --add-data "assets;assets" ^
   run.py
 if not exist "dist\OyunCevirmen\OyunCevirmen.exe" (
   echo. & echo HATA: exe olusturulamadi. Yukaridaki hata yazisini gonder.

@@ -26,7 +26,8 @@ jobs:
         run: >
           pyinstaller --noconfirm --clean --windowed --name OyunCevirmen
           --collect-data wordfreq --collect-submodules winrt
-          --hidden-import winrt.windows.foundation.collections --hidden-import app._version run.py
+          --hidden-import winrt.windows.foundation.collections --hidden-import app._version
+          --hidden-import PySide6.QtTextToSpeech --icon assets/icon.ico --add-data "assets;assets" run.py
       - name: Zip
         run: Compress-Archive -Path dist\OyunCevirmen -DestinationPath OyunCevirmen-windows.zip
       - name: Son sürüm olarak yayınla
