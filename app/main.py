@@ -20,6 +20,7 @@ from .overlay import Overlay, RegionSelector, ScreenMap
 from .translator import Translator
 from .vocab import Vocab
 from .windows import VocabWindow, SettingsDialog
+from .updater import Updater, current_version, is_frozen
 
 
 class Bus(QObject):
@@ -113,7 +114,10 @@ class App:
         b.status.connect(self.on_status)
 
         self.overlay.set_region(self.region, False)
+        self.updater = Updater(self.overlay.toast)
         self._build_tray()
+        if is_frozen():
+            QTimer.singleShot(8000, lambda: self.updater.check(silent=True))
 
         self.poll = QTimer(interval=25, timeout=self.tick)
         self.poll.start()
@@ -167,6 +171,8 @@ class App:
         m.addSeparator()
         m.addAction("Kelime listem", self.open_vocab)
         m.addAction("Ayarlar", self.open_settings)
+        m.addAction(f"Güncellemeleri kontrol et  (sürüm {current_version()})",
+                    lambda: self.updater.check(silent=False))
         m.addAction("Ayar klasörünü aç", lambda: os.startfile(data_dir()) if hasattr(os, "startfile") else None)
         m.addSeparator()
         m.addAction("Çıkış", self.quit)

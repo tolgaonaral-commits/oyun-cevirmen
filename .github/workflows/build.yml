@@ -20,11 +20,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
+      - name: Sürüm bilgisini yaz
+        run: Set-Content -Path app/_version.py -Value "BUILD_SHA = '${{ github.sha }}'" -Encoding utf8
       - name: Exe oluştur
         run: >
           pyinstaller --noconfirm --clean --windowed --name OyunCevirmen
           --collect-data wordfreq --collect-submodules winrt
-          --hidden-import winrt.windows.foundation.collections run.py
+          --hidden-import winrt.windows.foundation.collections --hidden-import app._version run.py
       - name: Zip
         run: Compress-Archive -Path dist\OyunCevirmen -DestinationPath OyunCevirmen-windows.zip
       - name: Son sürüm olarak yayınla
