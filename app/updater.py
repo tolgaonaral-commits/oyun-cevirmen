@@ -2,15 +2,16 @@
 from __future__ import annotations
 import os
 import re
-import subprocess
 import sys
 import tempfile
 import threading
 import zipfile
 
 import requests
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import QMessageBox, QProgressDialog
+
+from .selfupdate import APPLY_FLAG, MANUAL_URL, TMP_PREFIX, launch
 
 REPO = "tolgaonaral-commits/oyun-cevirmen"
 API = f"https://api.github.com/repos/{REPO}/releases/tags/latest"
@@ -55,8 +56,9 @@ class _Bus(QObject):
 
 
 class Updater:
-    def __init__(self, notify):
+    def __init__(self, notify, on_exit=lambda: None):
         self.notify = notify  # overlay toast fonksiyonu
+        self.on_exit = on_exit  # kapanmadan önce (tepsi simgesini kaldırmak vb.)
         self.bus = _Bus()
         self.bus.checked.connect(self._on_checked)
         self.bus.progress.connect(self._on_progress)
@@ -121,7 +123,7 @@ class Updater:
 
         def job():
             try:
-                tmp = tempfile.mkdtemp(prefix="OyunCevirmen_update_")
+                tmp = tempfile.mkdtemp(prefix=TMP_PREFIX)
                 zpath = os.path.join(tmp, ASSET)
                 with requests.get(info["url"], stream=True, timeout=30) as r:
                     r.raise_for_status()
@@ -165,21 +167,25 @@ class Updater:
 
     # ---------- kurulum ----------
     def _install_and_restart(self, tmp, src):
-        dst = os.path.dirname(sys.executable)
-        exe = os.path.join(dst, os.path.basename(sys.executable))
-        pid = os.getpid()
-        bat = os.path.join(tmp, "guncelle.bat")
-        with open(bat, "w", encoding="utf-8") as f:
-            f.write(f"""@echo off
-chcp 65001 >nul
-:bekle
-tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul && (timeout /t 1 /nobreak >nul & goto bekle)
-robocopy "{src}" "{dst}" /E /R:10 /W:1 /NFL /NDL /NJH /NJS /NP >nul
-start "" "{exe}"
-cd /d "%TEMP%"
-rmdir /s /q "{tmp}"
-""")
-        flags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
-        subprocess.Popen(["cmd", "/c", bat], creationflags=flags, close_fds=True)
+        """cmd/bat yok. Yeni exe'yi '--apply-update' ile başlatır, o da bizim kapanmamızı bekleyip
+        dosyaları kopyalar ve uygulamayı yeniden açar (bkz. selfupdate.py)."""
+        new_exe = os.path.join(src, "OyunCevirmen.exe")
+        try:
+            proc = launch([new_exe, APPLY_FLAG, str(os.getpid()), sys.executable], cwd=src)
+        except Exception as e:
+            QMessageBox.warning(None, "Güncelleme", f"Güncelleyici başlatılamadı:\n{e}")
+            return
+        self.busy = True
         self.notify("Güncelleniyor… uygulama birkaç saniye içinde yeniden açılacak", 5000)
-        os._exit(0)
+
+        def finish():
+            if proc.poll() not in (None, 0):  # güncelleyici hemen çöktüyse kapanma
+                self.busy = False
+                QMessageBox.warning(None, "Güncelleme", "Güncelleyici açılamadı. Yeni sürümü elle indirebilirsin:\n"
+                                    + MANUAL_URL)
+                return
+            try:
+                self.on_exit()
+            finally:
+                os._exit(0)
+        QTimer.singleShot(1200, finish)

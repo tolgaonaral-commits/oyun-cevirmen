@@ -127,5 +127,14 @@ app/ocr.py         Windows OCR + RapidOCR, satır ve kelime kutuları
 app/translator.py  Ollama (yerel yapay zekâ) + Google yedeği, önbellek
 app/vocab.py       kelime zorluğu (wordfreq), bildiklerim, geçmiş (SQLite)
 app/overlay.py     oyunun üstündeki şeffaf katman, kart, altyazı kutusu, bölge seçici
-app/windows.py     Kelime listem ve Ayarlar pencereleri
+app/dashboard.py   ana pencere: Ana Sayfa, Kelimelerim, Tekrar Et, Hızlı Çeviri, Ayarlar, Hakkında
+app/widgets.py     arayüz parçaları (anahtar, tuş yakalayıcı, kartlar)
+app/theme.py       renkler, stil, simge
+app/updater.py     güncellemeyi kontrol etme ve indirme
+app/selfupdate.py  indirilen sürümü kurup uygulamayı yeniden açma (cmd penceresi açmaz)
 ```
+
+## Güncelleme nasıl çalışıyor?
+Hakkında → **Güncellemeleri kontrol et**: yeni sürüm indirilir, uygulama kapanır, yeni sürüm kendini eski klasörün
+üstüne kopyalar ve uygulama birkaç saniye içinde yeniden açılır. Ayarların ve kelimelerin (`%APPDATA%\OyunCevirmen`)
+olduğu gibi kalır. Bir sorun olursa ayrıntılar `log.txt` dosyasına `[güncelleme]` satırları olarak yazılır.

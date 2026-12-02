@@ -18,7 +18,8 @@ from .config import Config, data_dir, level_threshold
 from .ocr import create_backend, english_tokens, sentence_context, word_at
 from .overlay import Overlay, RegionSelector, ScreenMap
 from .translator import Translator
-from .updater import Updater, is_frozen
+from .selfupdate import UPDATED_FLAG, cleanup_downloads
+from .updater import Updater, current_version, is_frozen
 from .vocab import Vocab
 
 
@@ -96,6 +97,7 @@ def wkey(word: str, ctx: str) -> str:
 class App:
     def __init__(self, qapp: QApplication, start_hidden=False):
         self.qapp = qapp
+        self.just_updated = UPDATED_FLAG in sys.argv
         self.cfg = Config()
         self.vocab = Vocab(os.path.join(data_dir(), "vocab.db"))
         self.tr = Translator(self.cfg, self.vocab)
@@ -156,15 +158,19 @@ class App:
         b.status.connect(self.on_status)
 
         self.overlay.set_region(self.region, False)
-        self.updater = Updater(self.toast)
+        self.updater = Updater(self.toast, on_exit=self.quit)
         self._build_tray()
 
         from .dashboard import MainWindow
         self.window = MainWindow(self)
-        if self.cfg["show_window_on_start"] and not start_hidden:
+        if self.just_updated:
+            self.window.go("about")
+        elif self.cfg["show_window_on_start"] and not start_hidden:
             self.window.show()
         if is_frozen():
             QTimer.singleShot(8000, lambda: self.updater.check(silent=True))
+        threading.Thread(target=cleanup_downloads, kwargs={"busy": lambda: self.updater.busy},
+                         daemon=True).start()
         if self.cfg["autostart"]:
             self.set_autostart(True)
 
@@ -199,8 +205,11 @@ class App:
         k = self.cfg
         ai = f"AI: {self.tr.model}" if self.tr.ollama_ok else (
             "Google Çeviri" if k["translator"] == "google" else "Yapay zekâ kapalı → Google")
-        self.bus.status.emit(f"✓ Hazır  ·  {ai}  ·  {k['key_inspect_hold']} basılı: kelime  ·  "
-                             f"{k['key_scan_toggle']}: tarama")
+        if self.just_updated:
+            self.bus.status.emit(f"✓ Güncelleme tamamlandı (sürüm {current_version()})  ·  {ai}")
+        else:
+            self.bus.status.emit(f"✓ Hazır  ·  {ai}  ·  {k['key_inspect_hold']} basılı: kelime  ·  "
+                                 f"{k['key_scan_toggle']}: tarama")
         if self.tr.ollama_ok:
             self.tr.warmup()
 
