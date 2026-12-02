@@ -1,0 +1,38 @@
+name: Windows exe
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Paketleri kur
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Exe oluştur
+        run: >
+          pyinstaller --noconfirm --clean --windowed --name OyunCevirmen
+          --collect-data wordfreq --collect-submodules winrt
+          --hidden-import winrt.windows.foundation.collections run.py
+      - name: Zip
+        run: Compress-Archive -Path dist\OyunCevirmen -DestinationPath OyunCevirmen-windows.zip
+      - name: "Son sürüm" olarak yayınla
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Son sürüm
+          prerelease: false
+          make_latest: true
+          files: OyunCevirmen-windows.zip
+          body: "Otomatik oluşturuldu: ${{ github.sha }}. Zip'i aç, OyunCevirmen klasöründeki OyunCevirmen.exe'yi çalıştır."
